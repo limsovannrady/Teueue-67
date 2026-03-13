@@ -1,0 +1,28 @@
+# Environment secrets — NEVER commit this
+.env
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Temporary images (generated at runtime)
+temp_images/
+
+# Downloaded fonts (auto-downloaded on first run)
+fonts/
+
+# IDE
+.vscode/
+.idea/
+*.swp

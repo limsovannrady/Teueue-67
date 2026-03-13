@@ -94,3 +94,14 @@ Generated React Query hooks and fetch client from the OpenAPI spec (e.g. `useHea
 ### `scripts` (`@workspace/scripts`)
 
 Utility scripts package. Each script is a `.ts` file in `src/` with a corresponding npm script in `package.json`. Run scripts via `pnpm --filter @workspace/scripts run <script>`. Scripts can import any workspace package (e.g., `@workspace/db`) by adding it as a dependency in `scripts/package.json`.
+
+## Standalone Python Bot
+
+`telegram-bot/` — A standalone Python Telegram bot (not part of the pnpm workspace).
+
+- `bot.py` — Main bot (aiogram 3.x async, Pillow image generation, Khmer font support)
+- `requirements.txt` — Python dependencies
+- `.env.example` / `.env` — BOT_TOKEN config
+- `README.md` — Full setup + deploy guide in English and Khmer
+- Fonts auto-downloaded to `fonts/` on first run (Noto Sans Khmer)
+- Run: `pip install -r requirements.txt && python bot.py`
