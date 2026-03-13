@@ -1,0 +1,2 @@
+.playwright-browsers/chromium-1155/chrome-linux/chrome filter=lfs diff=lfs merge=lfs -text
+.playwright-browsers/chromium_headless_shell-1155/chrome-linux/headless_shell filter=lfs diff=lfs merge=lfs -text

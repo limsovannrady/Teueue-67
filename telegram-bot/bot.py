@@ -1,14 +1,17 @@
 """
 Telegram Text-to-Image Bot
 Supports full Khmer script (អក្សរខ្មែរ) and any Unicode text.
-Uses aiogram 3.x (async) + Pillow for image generation.
+Uses aiogram 3.x (async) + headless Chromium for pixel-perfect rendering.
 """
 
 import asyncio
+import base64
+import html as html_lib
 import logging
 import os
+import subprocess
 import sys
-import textwrap
+import tempfile
 import urllib.request
 from io import BytesIO
 from pathlib import Path
@@ -18,7 +21,7 @@ from aiogram.enums import ParseMode
 from aiogram.filters import Command
 from aiogram.types import BufferedInputFile, Message
 from dotenv import load_dotenv
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -48,17 +51,13 @@ logger = logging.getLogger("TextToImageBot")
 FONTS_DIR = Path(__file__).parent / "fonts"
 FONTS_DIR.mkdir(exist_ok=True)
 
-# Primary font: Noto Sans Khmer (supports Khmer + Latin)
 FONT_FILENAME = "NotoSansKhmer-Regular.ttf"
 FONT_PATH = FONTS_DIR / FONT_FILENAME
-
-# GitHub raw URL for Noto Sans Khmer (Google Fonts)
 FONT_DOWNLOAD_URL = (
     "https://github.com/google/fonts/raw/main/ofl/notosanskhmer/"
     "NotoSansKhmer%5Bwdth%2Cwght%5D.ttf"
 )
 
-# Fallback: Noto Sans (covers Latin + many scripts, no Khmer glyphs)
 FALLBACK_FONT_FILENAME = "NotoSans-Regular.ttf"
 FALLBACK_FONT_PATH = FONTS_DIR / FALLBACK_FONT_FILENAME
 FALLBACK_FONT_URL = (
@@ -70,197 +69,201 @@ FALLBACK_FONT_URL = (
 def download_font(url: str, dest: Path) -> bool:
     """Download a font file from a URL. Returns True on success."""
     try:
-        logger.info(f"Downloading font from {url} → {dest}")
+        logger.info(f"Downloading font from {url}")
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=30) as response:
             data = response.read()
         dest.write_bytes(data)
-        logger.info(f"Font saved: {dest} ({len(data):,} bytes)")
+        logger.info(f"Font saved: {dest.name} ({len(data):,} bytes)")
         return True
     except Exception as exc:
-        logger.warning(f"Failed to download font from {url}: {exc}")
+        logger.warning(f"Failed to download font: {exc}")
         return False
 
 
 def ensure_fonts() -> None:
     """Make sure at least one usable font exists locally."""
     if not FONT_PATH.exists():
-        ok = download_font(FONT_DOWNLOAD_URL, FONT_PATH)
-        if not ok:
-            logger.warning("Primary font download failed; trying fallback.")
-
+        download_font(FONT_DOWNLOAD_URL, FONT_PATH)
     if not FALLBACK_FONT_PATH.exists():
         download_font(FALLBACK_FONT_URL, FALLBACK_FONT_PATH)
 
 
-def get_font(size: int) -> ImageFont.FreeTypeFont:
-    """Return the best available font at the requested size."""
+def get_font_base64() -> str:
+    """Read the best available font and return it as a base64 string."""
     for path in [FONT_PATH, FALLBACK_FONT_PATH]:
         if path.exists():
-            try:
-                return ImageFont.truetype(str(path), size=size)
-            except Exception as exc:
-                logger.warning(f"Could not load font {path}: {exc}")
-    logger.warning("No custom font available; using Pillow default.")
-    return ImageFont.load_default()
+            return base64.b64encode(path.read_bytes()).decode()
+    return ""
 
 
 # ---------------------------------------------------------------------------
-# Image generation
+# Chromium headless renderer
 # ---------------------------------------------------------------------------
 
-# Canvas constraints
-MIN_WIDTH = 800
-MAX_WIDTH = 1200
-MIN_HEIGHT = 600
-MAX_HEIGHT = 2000
+CHROMIUM_CMD = "chromium-browser"
+CHROMIUM_FLAGS = [
+    "--headless=new",
+    "--disable-gpu",
+    "--no-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-software-rasterizer",
+    "--hide-scrollbars",
+]
 
-PADDING = 60           # pixels around text
-FONT_SIZE_BASE = 42    # starting font size
-FONT_SIZE_MIN = 20     # smallest acceptable font
-LINE_SPACING = 1.35    # multiplier for line height
+# Canvas dimensions
+CANVAS_WIDTH = 960    # viewport width in pixels
+CANVAS_MAX_HEIGHT = 3000
 
-BG_COLOR = (250, 250, 252)          # very light gray-white
-BORDER_COLOR = (220, 222, 228)      # subtle light gray border
-TEXT_COLOR = (18, 18, 24)           # near-black
-CAPTION_COLOR = (120, 120, 140)     # muted gray for caption
-
-
-def measure_text(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont):
-    """Return (width, height) of rendered text including descenders."""
-    bbox = draw.textbbox((0, 0), text, font=font)
-    return bbox[2] - bbox[0], bbox[3] - bbox[1]
+# Background color (must match HTML CSS)
+BG_RGB = (250, 250, 252)
 
 
-def wrap_lines(text: str, draw: ImageDraw.ImageDraw, font, max_width: int) -> list[str]:
+def _pick_font_size(text_len: int) -> int:
+    """Choose an appropriate base font size based on message length."""
+    if text_len <= 80:
+        return 44
+    if text_len <= 200:
+        return 38
+    if text_len <= 500:
+        return 32
+    if text_len <= 1000:
+        return 26
+    return 22
+
+
+def _build_html(text: str, font_b64: str) -> str:
+    """Render the user's text into a self-contained HTML page."""
+    font_face = ""
+    if font_b64:
+        font_face = f"""
+        @font-face {{
+            font-family: 'KhmerFont';
+            src: url('data:font/truetype;base64,{font_b64}') format('truetype');
+            font-weight: normal;
+            font-style: normal;
+        }}"""
+
+    font_family = "'KhmerFont', 'Noto Sans Khmer', 'Khmer OS', sans-serif"
+    font_size = _pick_font_size(len(text))
+
+    # Escape HTML entities so raw text renders correctly
+    safe_text = html_lib.escape(text)
+
+    return f"""<!DOCTYPE html>
+<html lang="km">
+<head>
+<meta charset="UTF-8">
+<style>
+  {font_face}
+
+  * {{
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+  }}
+
+  html, body {{
+    width: {CANVAS_WIDTH}px;
+    background: rgb({BG_RGB[0]}, {BG_RGB[1]}, {BG_RGB[2]});
+  }}
+
+  .card {{
+    width: 100%;
+    border: 2px solid #d0d2da;
+    background: rgb({BG_RGB[0]}, {BG_RGB[1]}, {BG_RGB[2]});
+    padding: 56px 64px 48px;
+  }}
+
+  .text-block {{
+    font-family: {font_family};
+    font-size: {font_size}px;
+    line-height: 1.75;
+    color: #121218;
+    white-space: pre-wrap;
+    word-break: break-word;
+    text-align: center;
+  }}
+
+  .caption {{
+    margin-top: 28px;
+    font-family: {font_family};
+    font-size: 15px;
+    color: #888898;
+    text-align: center;
+  }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="text-block">{safe_text}</div>
+    <div class="caption">Text to Image Bot 🇰🇭 · បំប្លែងអត្ថបទ​ ជា​រូបភាព</div>
+  </div>
+</body>
+</html>"""
+
+
+def _crop_bottom_whitespace(img: Image.Image, padding: int = 0) -> Image.Image:
     """
-    Wrap lines so each one fits within max_width pixels.
-    Preserves the user's own line breaks.
+    Trim trailing rows that are all background color.
+    Adds `padding` extra pixels below the last content row.
     """
-    result = []
-    for raw_line in text.splitlines():
-        if not raw_line.strip():
-            result.append("")
-            continue
-        w, _ = measure_text(draw, raw_line, font)
-        if w <= max_width:
-            result.append(raw_line)
-            continue
-        # Binary-search for the correct wrap width in characters
-        # (works for both Latin and Khmer because PIL measures pixels)
-        words = list(raw_line)  # character-by-character split for Khmer
-        # Try word-level split first (Latin-friendly)
-        word_split = raw_line.split()
-        if len(word_split) > 1:
-            # Standard word-wrap
-            wrapped = textwrap.wrap(raw_line, width=80)
-            for seg in wrapped:
-                w2, _ = measure_text(draw, seg, font)
-                if w2 <= max_width:
-                    result.append(seg)
-                else:
-                    # Still too wide – force character wrap
-                    result.extend(_char_wrap(draw, seg, font, max_width))
-        else:
-            result.extend(_char_wrap(draw, raw_line, font, max_width))
-    return result
+    width, height = img.size
+    pixels = img.load()
 
-
-def _char_wrap(draw, text: str, font, max_width: int) -> list[str]:
-    """Wrap a single run of text character-by-character."""
-    lines = []
-    current = ""
-    for ch in text:
-        candidate = current + ch
-        w, _ = measure_text(draw, candidate, font)
-        if w > max_width and current:
-            lines.append(current)
-            current = ch
-        else:
-            current = candidate
-    if current:
-        lines.append(current)
-    return lines
-
-
-def generate_image(text: str) -> bytes:
-    """
-    Render *text* onto a PNG image and return the raw bytes.
-    Font size auto-adjusts so everything fits within the canvas.
-    """
-    # --- Step 1: find a font size that fits ---
-    font_size = FONT_SIZE_BASE
-    font = get_font(font_size)
-
-    # We need a temporary draw surface to measure text
-    probe_img = Image.new("RGB", (MAX_WIDTH, MAX_HEIGHT), BG_COLOR)
-    draw = ImageDraw.Draw(probe_img)
-
-    usable_width = MAX_WIDTH - 2 * PADDING
-
-    while font_size >= FONT_SIZE_MIN:
-        font = get_font(font_size)
-        lines = wrap_lines(text, draw, font, usable_width)
-        line_h = int(font_size * LINE_SPACING)
-        total_text_h = len(lines) * line_h
-        total_h = total_text_h + 2 * PADDING + 40  # 40 for caption
-
-        if total_h <= MAX_HEIGHT:
+    last_row = 0
+    for y in range(height - 1, -1, -1):
+        # Sample every 8 pixels for speed
+        is_bg = all(
+            abs(pixels[x, y][0] - BG_RGB[0]) <= 6
+            and abs(pixels[x, y][1] - BG_RGB[1]) <= 6
+            and abs(pixels[x, y][2] - BG_RGB[2]) <= 6
+            for x in range(0, width, 8)
+        )
+        if not is_bg:
+            last_row = y
             break
-        font_size -= 2  # shrink and retry
 
-    # --- Step 2: compute final canvas size ---
-    lines = wrap_lines(text, draw, font, usable_width)
-    line_h = int(font_size * LINE_SPACING)
+    crop_y = min(last_row + padding, height)
+    return img.crop((0, 0, width, crop_y))
 
-    # Actual width = widest line
-    max_line_w = max(
-        (measure_text(draw, ln, font)[0] for ln in lines if ln),
-        default=0,
-    )
-    canvas_w = max(MIN_WIDTH, min(MAX_WIDTH, max_line_w + 2 * PADDING))
-    total_text_h = len(lines) * line_h
-    caption_h = 36  # space for caption text
-    canvas_h = max(MIN_HEIGHT, min(MAX_HEIGHT, total_text_h + 2 * PADDING + caption_h))
 
-    # --- Step 3: draw ---
-    img = Image.new("RGB", (canvas_w, canvas_h), BG_COLOR)
-    draw = ImageDraw.Draw(img)
+def generate_image(text: str, font_b64: str) -> bytes:
+    """
+    Render *text* to a PNG using headless Chromium.
+    Returns raw PNG bytes.
+    """
+    html_content = _build_html(text, font_b64)
 
-    # Border
-    draw.rectangle(
-        [2, 2, canvas_w - 3, canvas_h - 3],
-        outline=BORDER_COLOR,
-        width=2,
-    )
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        html_file = tmp / "page.html"
+        png_file = tmp / "screenshot.png"
 
-    # Center text block vertically (above caption area)
-    text_area_h = canvas_h - caption_h - PADDING // 2
-    text_block_h = total_text_h
-    y_start = max(PADDING, (text_area_h - text_block_h) // 2)
+        html_file.write_text(html_content, encoding="utf-8")
 
-    for line in lines:
-        if line:
-            lw, _ = measure_text(draw, line, font)
-        else:
-            lw = 0
-        x = (canvas_w - lw) // 2  # center horizontally
-        draw.text((x, y_start), line, font=font, fill=TEXT_COLOR)
-        y_start += line_h
+        cmd = [
+            CHROMIUM_CMD,
+            *CHROMIUM_FLAGS,
+            f"--window-size={CANVAS_WIDTH},{CANVAS_MAX_HEIGHT}",
+            f"--screenshot={png_file}",
+            f"file://{html_file}",
+        ]
 
-    # Caption
-    caption_text = "Text to Image Bot 🇰🇭 · បំប្លែងអត្ថបទ​ ជា​រូបភាព"
-    caption_font = get_font(max(14, font_size // 3))
-    cap_w, cap_h = measure_text(draw, caption_text, caption_font)
-    cap_x = (canvas_w - cap_w) // 2
-    cap_y = canvas_h - cap_h - 10
-    draw.text((cap_x, cap_y), caption_text, font=caption_font, fill=CAPTION_COLOR)
+        proc = subprocess.run(cmd, capture_output=True, timeout=30)
 
-    # Serialize to bytes
-    buf = BytesIO()
-    img.save(buf, format="PNG", optimize=True)
-    buf.seek(0)
-    return buf.read()
+        if proc.returncode != 0 or not png_file.exists():
+            err = proc.stderr.decode(errors="replace")[:500]
+            raise RuntimeError(f"Chromium exited {proc.returncode}: {err}")
+
+        # Load the screenshot and crop whitespace at the bottom
+        img = Image.open(png_file).convert("RGB")
+        img = _crop_bottom_whitespace(img, padding=2)
+
+        buf = BytesIO()
+        img.save(buf, format="PNG", optimize=True)
+        buf.seek(0)
+        return buf.read()
 
 
 # ---------------------------------------------------------------------------
@@ -288,17 +291,19 @@ HELP_MSG = (
     "  /start – Welcome message\n"
     "  /help  – This help message\n\n"
     "<b>Usage:</b>\n"
-    "Send any text (Khmer, English, or mixed) and the bot will reply with a PNG image "
-    "containing your text rendered with a Khmer-compatible font.\n\n"
+    "Send any text (Khmer, English, or mixed) and the bot replies with "
+    "a crisp PNG image rendered using a real browser engine.\n\n"
     "<b>Tips:</b>\n"
-    "• Multi-line messages are preserved as-is.\n"
-    "• Very long text is auto-wrapped and the font size is reduced if needed.\n"
+    "• Multi-line messages are preserved exactly.\n"
     "• Maximum 2,000 characters per message.\n\n"
     "<b>ចំណារ:</b>\n"
-    "ផ្ញើអត្ថបទខ្មែរ ឬ អង់គ្លេស ហើយ Bot នឹងបង្ហាញជារូបភាព PNG ដែលមានអត្ថបទច្បាស់លាស់។"
+    "ផ្ញើអត្ថបទខ្មែរ ឬ អង់គ្លេស Bot នឹងបង្ហាញជារូបភាព PNG ច្បាស់លាស់!"
 )
 
 MAX_TEXT_LENGTH = 2000
+
+# Pre-load font once at startup
+_FONT_B64: str = ""
 
 
 @dp.message(Command("start"))
@@ -325,24 +330,21 @@ async def handle_text(message: Message) -> None:
 
     if len(text) > MAX_TEXT_LENGTH:
         await message.reply(
-            f"⚠️ Text is too long ({len(text):,} chars). "
+            f"⚠️ Text too long ({len(text):,} chars). "
             f"Maximum is {MAX_TEXT_LENGTH:,} characters.\n"
             f"អត្ថបទវែងពេក ({len(text):,} តួ)។ អតិបរមា {MAX_TEXT_LENGTH:,} តួ។"
         )
         return
 
-    # Show typing indicator
     await message.bot.send_chat_action(message.chat.id, action="upload_photo")
 
     try:
         img_bytes = await asyncio.get_event_loop().run_in_executor(
-            None, generate_image, text
+            None, generate_image, text, _FONT_B64
         )
     except Exception as exc:
         logger.error(f"Image generation failed for user {user_id}: {exc}", exc_info=True)
-        await message.reply(
-            "❌ Sorry, something went wrong while generating your image. Please try again."
-        )
+        await message.reply("❌ Sorry, something went wrong. Please try again.")
         return
 
     photo = BufferedInputFile(img_bytes, filename="text_image.png")
@@ -361,7 +363,13 @@ async def handle_text(message: Message) -> None:
 # ---------------------------------------------------------------------------
 
 async def main() -> None:
+    global _FONT_B64
+
     ensure_fonts()
+    logger.info("Pre-loading font into memory…")
+    _FONT_B64 = get_font_base64()
+    logger.info(f"Font loaded ({len(_FONT_B64):,} base64 chars)")
+
     bot = Bot(token=BOT_TOKEN)
     logger.info("Bot is starting…")
     try:
