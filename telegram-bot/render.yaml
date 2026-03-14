@@ -1,0 +1,21 @@
+# Render Blueprint — https://render.com/docs/blueprint-spec
+#
+# Deploy as a Docker Background Worker (no HTTP port needed).
+# 1. Push this repo (or just the telegram-bot/ folder) to GitHub.
+# 2. In Render dashboard → New → Blueprint → connect your repo.
+#    Render will read this file automatically.
+# 3. Set BOT_TOKEN in the Environment tab (mark it as a secret).
+
+services:
+  - type: worker
+    name: telegram-text-to-image-bot
+    runtime: docker
+    dockerfilePath: ./Dockerfile    # relative to repo root (or to dockerContext)
+    dockerContext: .                # build context = telegram-bot/ folder
+    plan: starter                   # free-tier compatible; upgrade for more RAM
+    autoDeploy: true                # re-deploy on every git push to main
+    envVars:
+      - key: BOT_TOKEN
+        sync: false                 # Render will prompt you to enter the value
+      - key: PYTHONUNBUFFERED
+        value: "1"

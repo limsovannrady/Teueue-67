@@ -101,13 +101,40 @@ def get_font_base64() -> str:
 # Chromium headless renderer
 # ---------------------------------------------------------------------------
 
-CHROMIUM_CMD = "chromium-browser"
+def _find_chromium() -> str:
+    """
+    Return the first Chromium/Chrome binary found in PATH.
+    - Nix / Replit  → chromium-browser
+    - Debian/Ubuntu → chromium
+    - CI / other    → google-chrome-stable, google-chrome
+    Raises RuntimeError if none are found.
+    """
+    import shutil
+    candidates = [
+        os.environ.get("CHROMIUM_CMD", ""),   # honour override env var
+        "chromium-browser",
+        "chromium",
+        "google-chrome-stable",
+        "google-chrome",
+    ]
+    for cmd in candidates:
+        if cmd and shutil.which(cmd):
+            logger.info(f"Chromium binary: {cmd}")
+            return cmd
+    raise RuntimeError(
+        "No Chromium/Chrome browser found. "
+        "Install chromium (Debian) or chromium-browser (NixOS)."
+    )
+
+
 CHROMIUM_FLAGS = [
     "--headless=new",
     "--disable-gpu",
     "--no-sandbox",
     "--disable-dev-shm-usage",
     "--disable-software-rasterizer",
+    "--disable-setuid-sandbox",
+    "--no-zygote",
     "--hide-scrollbars",
 ]
 
@@ -228,7 +255,7 @@ def _crop_bottom_whitespace(img: Image.Image, padding: int = 0) -> Image.Image:
     return img.crop((0, 0, width, crop_y))
 
 
-def generate_image(text: str, font_b64: str) -> bytes:
+def generate_image(text: str, font_b64: str, chromium_cmd: str) -> bytes:
     """
     Render *text* to a PNG using headless Chromium.
     Returns raw PNG bytes.
@@ -243,7 +270,7 @@ def generate_image(text: str, font_b64: str) -> bytes:
         html_file.write_text(html_content, encoding="utf-8")
 
         cmd = [
-            CHROMIUM_CMD,
+            chromium_cmd,
             *CHROMIUM_FLAGS,
             f"--window-size={CANVAS_WIDTH},{CANVAS_MAX_HEIGHT}",
             f"--screenshot={png_file}",
@@ -302,8 +329,9 @@ HELP_MSG = (
 
 MAX_TEXT_LENGTH = 2000
 
-# Pre-load font once at startup
+# Pre-loaded at startup
 _FONT_B64: str = ""
+_CHROMIUM_CMD: str = ""
 
 
 @dp.message(Command("start"))
@@ -340,7 +368,7 @@ async def handle_text(message: Message) -> None:
 
     try:
         img_bytes = await asyncio.get_event_loop().run_in_executor(
-            None, generate_image, text, _FONT_B64
+            None, generate_image, text, _FONT_B64, _CHROMIUM_CMD
         )
     except Exception as exc:
         logger.error(f"Image generation failed for user {user_id}: {exc}", exc_info=True)
@@ -363,12 +391,25 @@ async def handle_text(message: Message) -> None:
 # ---------------------------------------------------------------------------
 
 async def main() -> None:
-    global _FONT_B64
+    global _FONT_B64, _CHROMIUM_CMD
 
+    # --- Startup checks ---
     ensure_fonts()
+
     logger.info("Pre-loading font into memory…")
     _FONT_B64 = get_font_base64()
-    logger.info(f"Font loaded ({len(_FONT_B64):,} base64 chars)")
+    if _FONT_B64:
+        logger.info(f"Font loaded ({len(_FONT_B64):,} base64 chars)")
+    else:
+        logger.warning("No font file found — Khmer text may not render correctly!")
+
+    _CHROMIUM_CMD = _find_chromium()
+    # Quick smoke-test: verify chromium can print its version
+    result = subprocess.run(
+        [_CHROMIUM_CMD, "--version"],
+        capture_output=True, timeout=10,
+    )
+    logger.info(f"Chromium check: {result.stdout.decode().strip()}")
 
     bot = Bot(token=BOT_TOKEN)
     logger.info("Bot is starting…")

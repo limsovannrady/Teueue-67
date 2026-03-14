@@ -65,22 +65,22 @@ Send any Telegram message to your bot — you'll receive a PNG image back!
 
 ---
 
-### Deploy on Render (free hosting)
+### Deploy on Render (Docker — recommended)
 
-1. Push your code to a **GitHub repository**
+This project includes a `Dockerfile` and a `render.yaml` blueprint for one-click Docker deployment.
+
+1. Push your code to a **GitHub repository** (push only the `telegram-bot/` folder as the repo root, or the full monorepo)
 2. Go to [render.com](https://render.com) and sign up for free
-3. Click **New → Web Service** (or **Background Worker**)
-4. Connect your GitHub repo
-5. Set these values:
-   - **Build Command:** `pip install -r requirements.txt`
-   - **Start Command:** `python bot.py`
-   - **Environment:** Python 3
-6. Add your environment variable:
+3. Click **New → Blueprint** and connect your GitHub repo
+   - Render will automatically read `render.yaml` and create the Background Worker
+4. In the Render dashboard, set the secret environment variable:
    - Key: `BOT_TOKEN`
    - Value: your token from BotFather
-7. Click **Deploy**
+5. Click **Deploy**
 
-> ⚠️ Use a **Background Worker** (not a Web Service) on Render for a polling bot — it does not need an HTTP port.
+**Why Docker?** The bot uses headless Chromium to render Khmer text correctly. The `Dockerfile` installs Chromium, Noto fonts, and pre-downloads the Khmer font — so everything is self-contained.
+
+> Render's **Starter plan** (free) is sufficient for a polling bot.
 
 ---
 
